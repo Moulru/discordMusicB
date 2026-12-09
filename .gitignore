@@ -20,6 +20,9 @@ web/dist/
 # Logs
 *.log
 
+# 로컬 오디오 캐시
+cache/
+
 # OS
 .DS_Store
 .localized

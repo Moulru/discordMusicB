@@ -10,7 +10,7 @@ set -e
 
 cd "$(dirname "$0")"
 
-PROJECT_NAME="ayaya-playlist"
+PROJECT_NAME="music-playlist"
 
 if [ -z "${CLOUDFLARE_API_TOKEN:-}" ]; then
   echo "❌ CLOUDFLARE_API_TOKEN 환경변수가 비어있어요."; exit 1
@@ -20,12 +20,12 @@ if [ -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]; then
 fi
 
 echo "▶ 1/8 D1 데이터베이스 생성/조회..."
-DB_OUT=$(npx wrangler d1 create ayaya_playlist 2>&1 || true)
+DB_OUT=$(npx wrangler d1 create music_playlist 2>&1 || true)
 DB_ID=$(echo "$DB_OUT" | grep -Eo '[a-f0-9-]{36}' | head -1 || true)
 if [ -z "$DB_ID" ]; then
   echo "기존 DB 찾는 중..."
   LIST_OUT=$(npx wrangler d1 list 2>&1)
-  DB_ID=$(echo "$LIST_OUT" | grep -E "ayaya_playlist" | grep -Eo '[a-f0-9-]{36}' | head -1 || true)
+  DB_ID=$(echo "$LIST_OUT" | grep -E "music_playlist" | grep -Eo '[a-f0-9-]{36}' | head -1 || true)
 fi
 if [ -z "$DB_ID" ]; then echo "❌ D1 database ID 추출 실패"; exit 1; fi
 echo "✓ D1 database_id: $DB_ID"
@@ -34,11 +34,11 @@ echo "▶ 2/8 wrangler.toml database_id 갱신..."
 sed -i.bak -E "s/database_id = \"[^\"]+\"/database_id = \"$DB_ID\"/" wrangler.toml && rm -f wrangler.toml.bak
 
 echo "▶ 3/8 D1 마이그레이션 적용 (스키마/시드/보안/제목)..."
-npx wrangler d1 execute ayaya_playlist --remote --file=./migrations/0001_init.sql
-npx wrangler d1 execute ayaya_playlist --remote --file=./migrations/0002_seed.sql || true
-npx wrangler d1 execute ayaya_playlist --remote --file=./migrations/0003_security.sql || true
-npx wrangler d1 execute ayaya_playlist --remote --file=./migrations/0004_song_title.sql || true
-npx wrangler d1 execute ayaya_playlist --remote --file=./migrations/0005_trash.sql || true
+npx wrangler d1 execute music_playlist --remote --file=./migrations/0001_init.sql
+npx wrangler d1 execute music_playlist --remote --file=./migrations/0002_seed.sql || true
+npx wrangler d1 execute music_playlist --remote --file=./migrations/0003_security.sql || true
+npx wrangler d1 execute music_playlist --remote --file=./migrations/0004_song_title.sql || true
+npx wrangler d1 execute music_playlist --remote --file=./migrations/0005_trash.sql || true
 
 echo "▶ 4/8 Pages 프로젝트 생성/확인..."
 npx wrangler pages project create "$PROJECT_NAME" --production-branch=main 2>&1 | tail -3 || true
@@ -66,7 +66,7 @@ echo ""
 echo "========================================"
 echo "✅ 배포 완료"
 echo "========================================"
-echo "1) /Users/medi/Music/config.py 갱신:"
+echo "1) config.py 갱신 (봇 폴더):"
 echo "   WORKER_URL = \"$PROD_URL\""
 echo "   BOT_TOKEN_FOR_WORKER = \"$BOT_TOKEN\""
 echo ""

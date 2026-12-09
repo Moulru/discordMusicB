@@ -30,6 +30,13 @@ guild_states = {}  # guild_id -> state dict
 MAX_SEARCH_LEN = 500       # !play 검색어/URL 길이 제한 (메모리 보호)
 AUTOPLAY_HISTORY_MAX = 50  # autoplay 중복 방지 set 상한
 
+# 2026-08-18: YouTube 403(레이트리밋) 대응
+# ffmpeg가 재생 시작 직후 오류 코드로 죽으면 "곡 끝남"이 아니라 "재생 실패"로 판정.
+# 즉시 다음 곡으로 넘기면 큐 전체가 몇 초 만에 전소되므로, 같은 곡을 백오프 후 재시도한다.
+PLAY_FAIL_MAX_ELAPSED = 10.0        # 재생 시작 후 이 시간(초) 내 오류 종료 → 재생 실패로 간주
+PLAY_FAIL_BACKOFF = [5, 15, 40, 90] # 연속 실패 n회차 대기 시간(초)
+PLAY_FAIL_MAX_STREAK = 4            # 연속 실패 이 횟수 도달 시 큐를 보존한 채 정지
+
 
 def _title_cache_set(search: str, title: str) -> None:
     """LRU 갱신 + 상한 초과 시 가장 오래된 항목 제거"""
@@ -45,6 +52,127 @@ def _title_cache_get(search: str) -> "str | None":
         title_cache.move_to_end(search)
         return title_cache[search]
     return None
+
+
+# 2026-10-31: 로컬 오디오 캐시 — 끝까지 받은 곡을 저장해두고, 다시 나오면 YouTube 없이 디스크에서 재생.
+# 정리 기준은 "마지막으로 들은 시각"(파일 mtime, 재생할 때마다 갱신) → 오래전에 받았어도 최근 들은 곡은 유지.
+import os
+import shutil
+import threading
+
+CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
+CACHE_INDEX = os.path.join(CACHE_DIR, "index.json")
+CACHE_MAX_BYTES = 3 * 1024**3        # 캐시 상한 3GB
+CACHE_MIN_FREE_BYTES = 15 * 1024**3  # 디스크 여유가 이보다 적으면 오래된 곡부터 삭제
+_cache_lock = threading.Lock()
+_YT_ID_RE = re.compile(r'(?:v=|youtu\.be/)([A-Za-z0-9_-]{11})')
+
+os.makedirs(CACHE_DIR, exist_ok=True)
+for _f in os.listdir(CACHE_DIR):
+    if _f.endswith(".part"):  # 비정상 종료로 남은 미완성 파일
+        os.remove(os.path.join(CACHE_DIR, _f))
+
+
+def _cache_load_index() -> dict:
+    try:
+        with open(CACHE_INDEX, encoding="utf-8") as f:
+            return _json.load(f)
+    except Exception:
+        return {"ids": {}, "search": {}}  # ids: 영상ID → {title, page_url}, search: 검색어 → 영상ID
+
+
+_cache_index = _cache_load_index()
+
+
+def _cache_save_index() -> None:
+    tmp = CACHE_INDEX + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        _json.dump(_cache_index, f, ensure_ascii=False)
+    os.replace(tmp, CACHE_INDEX)
+
+
+def _cache_path(vid: str) -> str:
+    return os.path.join(CACHE_DIR, f"{vid}.audio")
+
+
+def _yt_id(url: "str | None") -> "str | None":
+    m = _YT_ID_RE.search(url or "")
+    return m.group(1) if m else None
+
+
+def cache_lookup(search: str) -> "tuple[str, str, str] | None":
+    """캐시 히트 시 (파일 경로, 제목, page_url), 없으면 None"""
+    with _cache_lock:
+        vid = _cache_index["search"].get(search) or _yt_id(search)
+        meta = _cache_index["ids"].get(vid) if vid else None
+    if not meta:
+        return None
+    path = _cache_path(vid)
+    if not os.path.exists(path):
+        return None
+    return path, meta["title"], meta["page_url"]
+
+
+def _cache_evict() -> None:
+    """마지막으로 들은 시각이 오래된 순으로, 상한/여유공간 조건을 만족할 때까지 삭제 (_cache_lock 안에서 호출)"""
+    files = []
+    for f in os.listdir(CACHE_DIR):
+        if f.endswith(".audio"):
+            p = os.path.join(CACHE_DIR, f)
+            st = os.stat(p)
+            files.append((st.st_mtime, st.st_size, f[:-len(".audio")], p))
+    files.sort()
+    total = sum(size for _, size, _, _ in files)
+    removed = set()
+    for _, size, vid, p in files:
+        if total <= CACHE_MAX_BYTES and shutil.disk_usage(CACHE_DIR).free >= CACHE_MIN_FREE_BYTES:
+            break
+        os.remove(p)
+        total -= size
+        removed.add(vid)
+    if removed:
+        _cache_index["ids"] = {k: v for k, v in _cache_index["ids"].items() if k not in removed}
+        _cache_index["search"] = {k: v for k, v in _cache_index["search"].items() if v not in removed}
+
+
+class _CacheTee:
+    """yt-dlp stdout을 ffmpeg로 넘기면서 같은 바이트를 임시 파일에도 기록"""
+
+    def __init__(self, src, vid: str):
+        self.src = src
+        self.vid = vid
+        self.tmp_path = os.path.join(CACHE_DIR, f"{vid}.{id(self)}.part")
+        self.f = open(self.tmp_path, "wb")
+        self.eof = False
+        self.ok = True
+
+    def read(self, n: int) -> bytes:
+        data = self.src.read(n)
+        if data:
+            if self.ok:
+                try:
+                    self.f.write(data)
+                except OSError:  # 디스크 부족 등 → 재생은 계속, 캐시만 포기
+                    self.ok = False
+        else:
+            self.eof = True
+        return data
+
+    def finish(self, complete: bool, search: str, title: str, page_url: str) -> None:
+        """끝까지 받았으면 캐시에 등록, 아니면 임시 파일 삭제"""
+        try:
+            self.f.close()
+            if not (complete and self.ok):
+                os.remove(self.tmp_path)
+                return
+            with _cache_lock:
+                os.replace(self.tmp_path, _cache_path(self.vid))
+                _cache_index["ids"][self.vid] = {"title": title, "page_url": page_url}
+                _cache_index["search"][search] = self.vid
+                _cache_evict()
+                _cache_save_index()
+        except Exception as e:
+            print(f"[cache] {self.vid}: {e}")
 
 
 def get_state(guild_id: int) -> dict:
@@ -69,6 +197,8 @@ def get_state(guild_id: int) -> dict:
             "np_reattach_scheduled": False,
             # 2026-05-17: update/reattach 동시 실행 race condition 방지
             "np_lock": None,  # asyncio.Lock(), event loop 안에서 lazy 생성
+            # 2026-08-18: 403 등으로 인한 연속 재생 실패 횟수
+            "fail_streak": 0,
         }
     return guild_states[guild_id]
 
@@ -80,6 +210,18 @@ ydl_opts = {
     "headers": {"User-Agent": "Mozilla/5.0"},
     # 2026-05-16: yt-dlp EJS 보조 스크립트 (deno + GitHub 원격 컴포넌트)
     "remote_components": ["ejs:github"],
+    # 2026-10-23: YouTube anti-bot 대응 — bgutil-ytdlp-pot-provider로 PO Token 자동 생성.
+    # 2026-10-30: extract_info에는 impersonate 안 씀 (localhost PO 서버 호출이 curl-cffi로 깨짐).
+    # 다운로드는 subprocess에서 impersonate 적용 (별도 프로세스라 충돌 X).
+    "extractor_args": {
+        "youtube": {
+            # 2026-11-13: PO Token Guide 권장안 — web(SABR 전용)·ios(플러그인 미지원) 제거.
+            # 2026-11-19: android_vr는 이제 PO 토큰 필요(폴백 불가) → 제거. mweb은 세션 따라 SABR 전용 실험에 걸려
+            # 오디오를 못 받을 때가 있어 tv_simply(PO 토큰)·web_embedded(토큰 불필요, PO 서버 장애 대비) 함께 사용.
+            # 8곡 테스트: PO 정상 시 전부 140(오디오).
+            "player_client": ["mweb", "tv_simply", "web_embedded"],
+        },
+    },
 }
 
 ffmpeg_options = {
@@ -177,7 +319,9 @@ def _extract_sync(search):
         title = info.get("title", search)
         stream_url = info.get("url")
         page_url = info.get("webpage_url", search)
-        return title, stream_url, page_url
+        # 2026-10-23: YouTube anti-bot — stream URL이 특정 UA/헤더 요구 → ffmpeg에 http_headers 전달 필요
+        http_headers = info.get("http_headers") or {}
+        return title, stream_url, page_url, http_headers
 
 
 async def extract_info(search):
@@ -211,8 +355,12 @@ async def _fetch_oembed_title(url: str) -> "str | None":
 async def fetch_title_only(search: str):
     if _title_cache_get(search) is not None:
         return
+    hit = cache_lookup(search)  # 2026-10-31: 캐시된 곡은 YouTube 조회 생략
+    if hit:
+        _title_cache_set(search, hit[1])
+        return
     try:
-        title, _, _ = await extract_info(search)
+        title, _, _, _ = await extract_info(search)
         _title_cache_set(search, title)
     except Exception:
         pass
@@ -223,10 +371,14 @@ async def prefetch_next(guild_id: int):
     if not state["queue"]:
         return
     next_search = state["queue"][0]
+    if cache_lookup(next_search):  # 2026-10-31: 캐시된 곡은 미리 추출할 필요 없음
+        state["prefetched"] = None
+        return
     try:
-        title, stream_url, page_url = await extract_info(next_search)
+        # 2026-10-23: http_headers 추가 저장 (ffmpeg 403 회피용)
+        title, stream_url, page_url, http_headers = await extract_info(next_search)
         _title_cache_set(next_search, title)
-        state["prefetched"] = (next_search, title, stream_url, page_url)
+        state["prefetched"] = (next_search, title, stream_url, page_url, http_headers)
     except Exception as e:
         # 2026-05-17: 디버깅용 로그 (silent 실패 → 추적 불가 문제 해결)
         print(f"[prefetch_next] {next_search!r}: {e}")
@@ -590,6 +742,66 @@ async def fetch_and_add_related(ctx_or_guild, page_url):
     await check_queue(guild)
 
 
+# 2026-08-18: 재생 종료 사유 판별 + 403 연속 실패 시 큐 보호
+# ffmpeg 종료 코드: 0 = 곡 정상 종료, 8 등 양수 = ffmpeg 자체 오류(주로 YouTube 403),
+# None = discord.py가 아직 죽이지 않은 상태(= !skip/!stop 등 수동 중단).
+async def handle_playback_end(guild, channel, source, started_at: float, search: str, cache_path: "str | None" = None):
+    state = get_state(guild.id)
+    elapsed = time.monotonic() - started_at
+
+    rc = None
+    try:
+        proc = getattr(source, "_process", None)
+        if proc:
+            rc = proc.poll()
+    except Exception:
+        rc = None
+
+    failed = rc is not None and rc > 0 and elapsed < PLAY_FAIL_MAX_ELAPSED
+    if not failed:
+        state["fail_streak"] = 0
+        await check_queue(guild, channel)
+        return
+
+    # 재생 실패 — 실패한 곡을 큐 맨 앞으로 되돌리고 스트림 URL을 폐기한다.
+    state["fail_streak"] += 1
+    streak = state["fail_streak"]
+    state["prefetched"] = None          # 같은 시점 URL이라 함께 만료됐을 가능성이 높음
+    if cache_path:  # 2026-10-31: 캐시 파일이 깨진 경우 → 삭제해서 재시도는 YouTube로
+        try:
+            os.remove(cache_path)
+        except OSError:
+            pass
+    state["queue"].insert(0, search)
+    state["current_song"] = None
+    state["current_search"] = None      # history에 실패곡이 쌓이지 않도록
+    print(f"[playback] failed (rc={rc}, {elapsed:.1f}s, streak={streak}): {search!r}")
+
+    if streak >= PLAY_FAIL_MAX_STREAK:
+        state["fail_streak"] = 0
+        if channel:
+            try:
+                await channel.send(embed=discord.Embed(
+                    description=(f"⚠️ YouTube가 연속 {streak}회 재생을 거부했어 (403).\n"
+                                 f"대기열 **{len(state['queue'])}곡은 그대로 보존**해뒀으니, "
+                                 "잠시 후 `!play 곡명` 으로 다시 시작하면 이어서 재생돼."),
+                    color=discord.Color.red()))
+            except Exception:
+                pass
+        return  # check_queue 미호출 → 채널 유지 + 큐 보존
+
+    delay = PLAY_FAIL_BACKOFF[min(streak - 1, len(PLAY_FAIL_BACKOFF) - 1)]
+    if channel and streak == 1:
+        try:
+            await channel.send(embed=discord.Embed(
+                description=f"⏳ YouTube 응답이 막혀서 {delay}초 뒤 같은 곡으로 다시 시도할게.",
+                color=discord.Color.orange()))
+        except Exception:
+            pass
+    await asyncio.sleep(delay)
+    await check_queue(guild, channel)
+
+
 async def check_queue(guild_or_ctx, channel: discord.TextChannel | None = None):
     """다음 곡 재생. guild_or_ctx는 Guild 또는 Context.
     2026-05-17: 재귀 → while 루프 (연속 실패 시 stack overflow 방지)
@@ -637,13 +849,22 @@ async def check_queue(guild_or_ctx, channel: discord.TextChannel | None = None):
 
         next_search = state["queue"].pop(0)
 
-        if state["prefetched"] and state["prefetched"][0] == next_search:
-            _, title, stream_url, page_url = state["prefetched"]
+        # 2026-10-31: 캐시 히트면 YouTube를 전혀 거치지 않음
+        hit = cache_lookup(next_search)
+        cache_path = None
+        if hit:
+            cache_path, title, page_url = hit
+            stream_url = cache_path
+            state["prefetched"] = None
+        elif state["prefetched"] and state["prefetched"][0] == next_search:
+            # 2026-10-23: prefetched 튜플에 http_headers 추가됨
+            _, title, stream_url, page_url, http_headers = state["prefetched"]
             state["prefetched"] = None
         else:
             state["prefetched"] = None
+            http_headers = {}
             try:
-                title, stream_url, page_url = await extract_info(next_search)
+                title, stream_url, page_url, http_headers = await extract_info(next_search)
             except Exception as e:
                 # 2026-05-17: 폴백 — URL이면 oEmbed로 제목 추출 후 검색 모드로 재시도
                 # (Premium/지역제한 영상의 경우 다른 영상 결과로 대체 재생)
@@ -652,7 +873,7 @@ async def check_queue(guild_or_ctx, channel: discord.TextChannel | None = None):
                     fb_title = await _fetch_oembed_title(next_search)
                     if fb_title:
                         try:
-                            title, stream_url, page_url = await extract_info(fb_title)
+                            title, stream_url, page_url, http_headers = await extract_info(fb_title)
                             fallback_used = True
                             if channel:
                                 try:
@@ -696,13 +917,79 @@ async def check_queue(guild_or_ctx, channel: discord.TextChannel | None = None):
 
         asyncio.create_task(prefetch_next(guild.id))
 
-        def after_playing(error):
-            asyncio.run_coroutine_threadsafe(check_queue(guild, channel), bot.loop)
+        # 2026-10-27: yt-dlp가 Chrome impersonate로 직접 다운로드 → ffmpeg stdin pipe.
+        # ffmpeg가 직접 googlevideo.com에 요청하면 TLS fingerprint로 봇 감지되어 403.
+        # 2026-10-30: stderr는 봇 로그로 (stdout 섞임 방지), 짧은 재시도 로직 추가.
+        import subprocess, sys
+        # 2026-10-31: 기본은 impersonate 없이 — impersonate가 로컬 PO 서버 호출을 깨뜨려 PO 토큰 없이
+        # 360p 영상(format 18, 오디오 대비 약 5배 크기)만 받고 있었음. 재시도(fail_streak>0)일 때만 impersonate로 폴백.
+        # 2026-11-19: 클라이언트 목록을 ydl_opts와 동일하게 mweb,tv_simply,web_embedded로 변경
+        def _spawn_yt_dlp(target, clients="mweb,tv_simply,web_embedded", impersonate=False):
+            return subprocess.Popen([
+                sys.executable, "-m", "yt_dlp",
+                "--no-playlist",
+                # 2026-11-19: 오디오가 없을 때 영상은 360p 이하로 (1080p HLS(96) 선택돼 수십 MB 받던 문제)
+                "-f", "bestaudio[ext=m4a]/bestaudio/best[height<=360]/best",
+                "-o", "-",
+                "--quiet",
+                "--no-warnings",
+                *(["--impersonate", "chrome"] if impersonate else []),
+                "--extractor-args", f"youtube:player_client={clients}",
+                target,
+            ], stdout=subprocess.PIPE, stderr=sys.stderr)  # stderr → bot.log로
+        yt_proc = tee = None
+        if cache_path:
+            # 2026-10-31: 캐시 재생 — mtime 갱신으로 "최근 들은 곡" 표시 (정리 대상에서 뒤로 밀림)
+            try:
+                os.utime(cache_path, None)
+            except OSError:
+                pass
+            source = discord.FFmpegPCMAudio(
+                cache_path,
+                before_options="-loglevel warning",
+                options="-vn -ar 48000 -ac 2",
+            )
+        else:
+            # 2026-10-31: 검색어 문자열 대신 extract_info가 찾아낸 영상 URL을 넘김 (검색어는 yt-dlp가 URL로 오인해 실패)
+            yt_proc = _spawn_yt_dlp(page_url or next_search, impersonate=state["fail_streak"] > 0)
+            # 2026-10-31: 재생하면서 같은 데이터를 캐시 임시 파일에 기록
+            vid = _yt_id(page_url)
+            if vid:
+                try:
+                    tee = _CacheTee(yt_proc.stdout, vid)
+                except OSError as e:
+                    print(f"[cache] tee open failed: {e}")
+            source = discord.FFmpegPCMAudio(
+                tee or yt_proc.stdout,
+                pipe=True,
+                before_options="-loglevel warning",
+                options="-vn -ar 48000 -ac 2",
+            )
+        started_at = time.monotonic()
 
-        voice_client.play(
-            discord.FFmpegPCMAudio(stream_url, **ffmpeg_options),
-            after=after_playing,
-        )
+        def after_playing(error, _src=source, _started=started_at, _search=next_search, _proc=yt_proc,
+                          _tee=tee, _title=title, _page=page_url, _cache=cache_path):
+            complete = False
+            if _proc is not None:
+                # 2026-10-31: 끝까지 받았는지 = 파이프 EOF + yt-dlp 정상 종료
+                if _tee is not None and _tee.eof:
+                    try:
+                        complete = _proc.wait(timeout=10) == 0
+                    except Exception:
+                        pass
+                # yt-dlp subprocess 정리 (zombie 방지)
+                try:
+                    _proc.terminate()
+                    _proc.wait(timeout=2)
+                except Exception:
+                    try: _proc.kill()
+                    except Exception: pass
+            if _tee is not None:
+                _tee.finish(complete, _search, _title, _page)
+            asyncio.run_coroutine_threadsafe(
+                handle_playback_end(guild, channel, _src, _started, _search, _cache), bot.loop)
+
+        voice_client.play(source, after=after_playing)
         # 채널 max bitrate에 맞춰 동적 설정 (Boost 서버에서 음질 최대화)
         try:
             ch_bitrate_kbps = max(64, voice_client.channel.bitrate // 1000)
@@ -787,6 +1074,35 @@ async def on_voice_state_update(member, before, after):
 # ──────────────────────────────────────────────
 # 명령어
 # ──────────────────────────────────────────────
+# 2026-11-19: 음성 접속 재시도 — Discord 음성 서버가 순간적으로 UDP 응답을 안 주면(IP discovery 타임아웃)
+# 한 번에 실패 처리되던 문제. 끊긴 채 남은 voice_client는 정리하고, 최대 3회까지 접속 시도.
+async def _connect_voice(ctx, voice_channel):
+    """연결된 voice_client 반환. 모두 실패하면 안내 메시지 보내고 None."""
+    for attempt in range(3):
+        stale = discord.utils.get(bot.voice_clients, guild=ctx.guild)
+        if stale is not None:
+            if stale.is_connected():
+                return stale
+            try:
+                await stale.disconnect(force=True)
+            except Exception:
+                pass
+        try:
+            return await voice_channel.connect(timeout=20)
+        except Exception as e:
+            print(f"[voice] 접속 실패 {attempt + 1}/3: {type(e).__name__} {e}")
+            await asyncio.sleep(2)
+    vc = discord.utils.get(bot.voice_clients, guild=ctx.guild)
+    if vc is not None:
+        try:
+            await vc.disconnect(force=True)
+        except Exception:
+            pass
+    await ctx.send(embed=discord.Embed(
+        description="음성 서버 연결에 실패했어 😢 잠시 후 다시 시도해줘!", color=discord.Color.red()))
+    return None
+
+
 # 2026-05-17: 명령어 공통 입력 검증 — 검색어 유효성 + 사용자 음성 채널 확인 + 봇 연결/이동
 async def _ensure_voice_for_command(ctx, search: "str | None") -> "tuple[bool, str | None]":
     """검증 + 봇 음성 연결 보장. (ok, sanitized_search) 반환. ok=False면 이미 안내 메시지 전송됨."""
@@ -804,8 +1120,10 @@ async def _ensure_voice_for_command(ctx, search: "str | None") -> "tuple[bool, s
         return False, None
     voice_channel = ctx.author.voice.channel
     voice_client = discord.utils.get(bot.voice_clients, guild=ctx.guild)
-    if not voice_client:
-        await voice_channel.connect()
+    if not voice_client or not voice_client.is_connected():
+        # 2026-11-19: 재시도 헬퍼 사용 (끊긴 채 남은 연결도 정리 후 재접속)
+        if await _connect_voice(ctx, voice_channel) is None:
+            return False, None
     elif voice_client.channel != voice_channel:
         # 봇이 다른 채널에 있으면 사용자 채널로 이동
         try:
@@ -976,8 +1294,11 @@ async def playlist_cmd(ctx, number: str, mode: str = None):
 
     voice_channel = ctx.author.voice.channel
     voice_client = discord.utils.get(bot.voice_clients, guild=ctx.guild)
-    if not voice_client:
-        voice_client = await voice_channel.connect()
+    if not voice_client or not voice_client.is_connected():
+        # 2026-11-19: 재시도 헬퍼 사용
+        voice_client = await _connect_voice(ctx, voice_channel)
+        if voice_client is None:
+            return
 
     state["np_channel_id"] = ctx.channel.id
 

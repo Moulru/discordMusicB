@@ -1,11 +1,11 @@
 #!/bin/bash
 # 2026-05-16: 매일 새벽 05:00 (KST) 실행되는 업데이트 + 재시작 스크립트
-# launchd com.medi.musicbot-update.plist에서 호출됨
+# launchd(macOS) 또는 cron 등 스케줄러에서 매일 호출
 
 cd "$(dirname "$0")"
 
 LOG="update.log"
-TMUX=/opt/homebrew/bin/tmux
+TMUX=/opt/homebrew/bin/tmux  # 2026-10-31: 봇은 전용 서버(-L musicbot) 사용
 PIP=./venv/bin/pip
 SESSION_NAME="musicbot"
 
@@ -16,12 +16,18 @@ log() {
 log "===================== 일일 업데이트 시작 ====================="
 
 # 1) 봇 종료
-if "$TMUX" has-session -t "$SESSION_NAME" 2>/dev/null; then
+if "$TMUX" -L musicbot has-session -t "$SESSION_NAME" 2>/dev/null; then
     log "tmux 세션 '$SESSION_NAME' 종료 중..."
-    "$TMUX" kill-session -t "$SESSION_NAME"
+    "$TMUX" -L musicbot kill-session -t "$SESSION_NAME"
     sleep 2
 else
     log "tmux 세션 '$SESSION_NAME' 미실행 상태."
+fi
+
+# 2026-10-31: bot.log 5MB 초과 시 bot.log.1로 교체 (봇 종료 직후라 쓰는 프로세스 없음, 백업 1개만 유지)
+if [ -f bot.log ] && [ "$(stat -f %z bot.log 2>/dev/null || stat -c %s bot.log)" -gt 5242880 ]; then
+    mv -f bot.log bot.log.1
+    log "bot.log 로테이션 완료 (→ bot.log.1)"
 fi
 
 # 2) 업데이트 대상 패키지 (봇이 의존하는 핵심만)
