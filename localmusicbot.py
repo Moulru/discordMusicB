@@ -309,7 +309,16 @@ def _extract_sync(search):
             info = ydl.extract_info(search, download=False)
         else:
             info = ydl.extract_info(f"ytsearch:{search}", download=False)
+            # 2026-12-11: 결과 0건 재검색 — YouTube가 일부 검색어(예: "아카사카 바니걸")를 성인 검색어로 보고
+            # 비로그인 사용자에게 "연령을 인증하세요" 화면만 반환. 단어를 덧붙이면 정상 검색되므로 "노래" → "가사" 순으로 재시도.
+            for suffix in ("노래", "가사"):
+                if info.get("entries") or "entries" not in info:
+                    break
+                print(f"[extract] 검색 결과 0건 → '{search} {suffix}'로 재검색")
+                info = ydl.extract_info(f"ytsearch:{search} {suffix}", download=False)
             if "entries" in info:
+                if not info["entries"]:
+                    raise ValueError(f"검색 결과 없음: {search}")
                 info = info["entries"][0]
         title = info.get("title", search)
         stream_url = info.get("url")
