@@ -31,7 +31,8 @@ if [ -f bot.log ] && [ "$(stat -f %z bot.log 2>/dev/null || stat -c %s bot.log)"
 fi
 
 # 2) 업데이트 대상 패키지 (봇이 의존하는 핵심만)
-TARGETS=("discord.py" "yt-dlp" "PyNaCl")
+# 2026-12-11: yt-dlp-ejs 추가 — yt-dlp 업데이트 시 요구 버전이 함께 올라감
+TARGETS=("discord.py" "yt-dlp" "yt-dlp-ejs" "PyNaCl")
 
 # 3) 업데이트 가능 목록 확인
 log "pip --outdated 확인 중..."

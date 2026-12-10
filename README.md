@@ -43,7 +43,7 @@ YouTube 음원을 Discord 음성 채널에서 재생하는 봇과, **Cloudflare 
 
 **재생 안정성**:
 - **PO Token 자동 생성** — [bgutil-ytdlp-pot-provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider)로 곡마다 토큰 발급, 로그인 쿠키 없이 오디오 전용 포맷(m4a) 수신
-- **멀티 클라이언트** — `mweb` · `tv_simply` · `web_embedded` 순으로 시도 (YouTube의 SABR 전용 실험·PO 서버 장애에도 재생 유지). 오디오가 없으면 360p 이하 영상으로 폴백
+- **yt-dlp 기본 클라이언트 사용** — 클라이언트를 직접 고정하지 않고 릴리스마다 YouTube 변화에 맞춰 조정되는 yt-dlp 기본값을 사용 (매일 자동 업데이트와 함께 가장 오래 버팀). 오디오가 없으면 360p 이하 영상으로 폴백
 - **yt-dlp → ffmpeg 파이프 재생** — ffmpeg가 YouTube에 직접 요청하지 않아 403 회피
 - **재생 실패 자동 재시도** — 시작 직후 실패(403 등)는 같은 곡을 백오프(5/15/40/90초) 후 재시도, 4회 연속 실패 시 큐를 보존한 채 정지
 - **로컬 오디오 캐시** — 끝까지 들은 곡은 `cache/`에 저장해 다음부터 디스크에서 재생. 상한 3GB + 디스크 여유 15GB 유지, **마지막으로 들은 시각** 기준으로 오래된 곡부터 삭제
@@ -173,7 +173,7 @@ cp config.example.py config.py
 
 > **macOS + launchd로 자동 실행할 때**: plist에 `<key>ProcessType</key><string>Interactive</string>`를 넣으세요. 기본값(백그라운드 분류)이면 macOS가 타이머를 몰아서 처리해 노래가 순간적으로 느려졌다 빨라지는 현상이 생깁니다.
 
-`update_and_restart.sh`를 매일 실행하도록 스케줄러에 등록하면 discord.py / yt-dlp / PyNaCl 업데이트, `bot.log` 5MB 로테이션, 봇 재시작을 자동으로 처리합니다.
+`update_and_restart.sh`를 매일 실행하도록 스케줄러에 등록하면 discord.py / yt-dlp / yt-dlp-ejs / PyNaCl 업데이트, `bot.log` 5MB 로테이션, 봇 재시작을 자동으로 처리합니다.
 
 ---
 

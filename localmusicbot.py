@@ -213,15 +213,10 @@ ydl_opts = {
     # 2026-10-23: YouTube anti-bot 대응 — bgutil-ytdlp-pot-provider로 PO Token 자동 생성.
     # 2026-10-30: extract_info에는 impersonate 안 씀 (localhost PO 서버 호출이 curl-cffi로 깨짐).
     # 다운로드는 subprocess에서 impersonate 적용 (별도 프로세스라 충돌 X).
-    "extractor_args": {
-        "youtube": {
-            # 2026-11-13: PO Token Guide 권장안 — web(SABR 전용)·ios(플러그인 미지원) 제거.
-            # 2026-11-19: android_vr는 이제 PO 토큰 필요(폴백 불가) → 제거. mweb은 세션 따라 SABR 전용 실험에 걸려
-            # 오디오를 못 받을 때가 있어 tv_simply(PO 토큰)·web_embedded(토큰 불필요, PO 서버 장애 대비) 함께 사용.
-            # 8곡 테스트: PO 정상 시 전부 140(오디오).
-            "player_client": ["mweb", "tv_simply", "web_embedded"],
-        },
-    },
+    # 2026-12-11: player_client 지정 제거 → yt-dlp 기본 클라이언트 사용.
+    # 직접 고른 목록(mweb/tv_simply/web_embedded)이 YouTube 변경으로 모두 막혀 360p 영상(18)만 받던 문제.
+    # yt-dlp가 릴리스마다 기본값을 YouTube에 맞춰 조정하고, 매일 자동 업데이트되므로 기본값이 가장 오래 버팀.
+    # (테스트: 6곡 모두 140 오디오, PO 서버 꺼져도 동일)
 }
 
 ffmpeg_options = {
@@ -923,8 +918,8 @@ async def check_queue(guild_or_ctx, channel: discord.TextChannel | None = None):
         import subprocess, sys
         # 2026-10-31: 기본은 impersonate 없이 — impersonate가 로컬 PO 서버 호출을 깨뜨려 PO 토큰 없이
         # 360p 영상(format 18, 오디오 대비 약 5배 크기)만 받고 있었음. 재시도(fail_streak>0)일 때만 impersonate로 폴백.
-        # 2026-11-19: 클라이언트 목록을 ydl_opts와 동일하게 mweb,tv_simply,web_embedded로 변경
-        def _spawn_yt_dlp(target, clients="mweb,tv_simply,web_embedded", impersonate=False):
+        # 2026-12-11: player_client 지정 제거 (ydl_opts와 동일하게 yt-dlp 기본 클라이언트 사용)
+        def _spawn_yt_dlp(target, impersonate=False):
             return subprocess.Popen([
                 sys.executable, "-m", "yt_dlp",
                 "--no-playlist",
@@ -934,7 +929,6 @@ async def check_queue(guild_or_ctx, channel: discord.TextChannel | None = None):
                 "--quiet",
                 "--no-warnings",
                 *(["--impersonate", "chrome"] if impersonate else []),
-                "--extractor-args", f"youtube:player_client={clients}",
                 target,
             ], stdout=subprocess.PIPE, stderr=sys.stderr)  # stderr → bot.log로
         yt_proc = tee = None
